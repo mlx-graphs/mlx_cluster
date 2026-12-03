@@ -10,6 +10,7 @@
 #include <sampling/HeteroNeighborSample.h>
 #include <sparse/SpMM.h>
 #include <sparse/GATv2Scores.h>
+#include <community/Community.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
@@ -482,5 +483,96 @@ NB_MODULE(_ext, m){
         R"(
             Low-level GATv2 attention scores. Prefer
             :func:`mlx_cluster.gatv2_scores`.
+        )");
+
+    // ---------------------------------------------------------------- community
+    auto to_stream = [](nb::object stream) {
+      return stream.is_none() ? mx::StreamOrDevice{}
+                              : nb::cast<mx::StreamOrDevice>(stream);
+    };
+
+    m.def(
+        "_segment_starts",
+        [to_stream](const mx::array& idx, const mx::array& flag, int size,
+                    int total, nb::object stream) {
+          return mlx_community::segment_starts(idx, flag, size, total, to_stream(stream));
+        },
+        "idx"_a, "flag"_a, "size"_a, "total"_a, nb::kw_only(),
+        "stream"_a = nb::none(),
+        R"(
+            ``start[idx[i]] = i`` for every flagged ``i`` (``idx`` sorted);
+            other slots hold ``total``. Prefer
+            :func:`mlx_cluster.community.segment_starts`.
+        )");
+
+    m.def(
+        "_segment_sum",
+        [to_stream](const mx::array& vals, const mx::array& start,
+                    const mx::array& end, nb::object stream) {
+          return mlx_community::segment_sum(vals, start, end, to_stream(stream));
+        },
+        "vals"_a, "start"_a, "end"_a, nb::kw_only(), "stream"_a = nb::none(),
+        R"(
+            ``sums[j] = vals[start[j]:end[j]].sum()`` without atomics. Prefer
+            :func:`mlx_cluster.community.segment_sum`.
+        )");
+
+    m.def(
+        "_louvain_move",
+        [to_stream](const mx::array& rowptr, const mx::array& col,
+                    const mx::array& w, const mx::array& comm,
+                    const mx::array& k, const mx::array& sigma,
+                    const mx::array& parity, const mx::array& age,
+                    const mx::array& pending, const mx::array& salt, float g,
+                    int hub_threshold, nb::object stream) {
+          auto r = mlx_community::louvain_move(
+              rowptr, col, w, comm, k, sigma, parity, age, pending, salt, g,
+              hub_threshold, to_stream(stream));
+          return nb::make_tuple(r[0], r[1]);
+        },
+        "rowptr"_a, "col"_a, "w"_a, "comm"_a, "k"_a, "sigma"_a, "parity"_a,
+        "age"_a, "pending"_a, "salt"_a, "g"_a, "hub_threshold"_a,
+        nb::kw_only(), "stream"_a = nb::none(),
+        R"(
+            Louvain local-moving proposals. Prefer
+            :func:`mlx_cluster.community.louvain_move`.
+        )");
+
+    m.def(
+        "_louvain_hub",
+        [to_stream](const mx::array& rowptr, const mx::array& col,
+                    const mx::array& w, const mx::array& comm,
+                    const mx::array& k, const mx::array& sigma,
+                    const mx::array& parity, const mx::array& hub_nodes,
+                    const mx::array& hub_off, const mx::array& hub_size,
+                    const mx::array& age, const mx::array& pending,
+                    const mx::array& salt, float g, int scratch_total,
+                    int tg_slots, nb::object stream) {
+          auto r = mlx_community::louvain_hub(
+              rowptr, col, w, comm, k, sigma, parity, hub_nodes, hub_off,
+              hub_size, age, pending, salt, g, scratch_total, tg_slots,
+              to_stream(stream));
+          return nb::make_tuple(r[0], r[1]);
+        },
+        "rowptr"_a, "col"_a, "w"_a, "comm"_a, "k"_a, "sigma"_a, "parity"_a,
+        "hub_nodes"_a, "hub_off"_a, "hub_size"_a, "age"_a, "pending"_a,
+        "salt"_a, "g"_a, "scratch_total"_a, "tg_slots"_a = 2048,
+        nb::kw_only(), "stream"_a = nb::none(),
+        R"(
+            Louvain proposals for hub rows. Prefer
+            :func:`mlx_cluster.community.louvain_hub`.
+        )");
+
+    m.def(
+        "_sigma_delta",
+        [to_stream](const mx::array& old_comm, const mx::array& new_comm,
+                    const mx::array& k, nb::object stream) {
+          return mlx_community::sigma_delta(old_comm, new_comm, k, to_stream(stream));
+        },
+        "old_comm"_a, "new_comm"_a, "k"_a, nb::kw_only(),
+        "stream"_a = nb::none(),
+        R"(
+            Change of community totals when nodes move. Prefer
+            :func:`mlx_cluster.community.sigma_delta`.
         )");
 }
