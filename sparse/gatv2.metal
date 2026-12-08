@@ -248,21 +248,29 @@ template <bool WITH_ATT>
 // One SIMD group per (row r, head h), as in gatv2_scores, but walking the
 // row's edges in CSR order. Lane l holds channels l, l + 32, ... (K of them),
 // so the 32 lanes read a source row x_src[j, h, :] together (contiguous), as
-// the threads of spmm_csr do. For each edge:
+// the threads of spmm_csr do. Every lane of a SIMD group shares (r, h) and the
+// edge loop, so all branches and simd_sums are uniform. No atomics; each
+// output is written once.
 //
-//   score = simd_sum(att . leaky_relu(x_src[j] + x_dst[r]))
-//   online softmax: m' = max(m, score), l = l * e^(m - m') + e^(score - m')
-//   acc = acc * e^(m - m') + e^(score - m') * x_src[j]   (same loaded row)
-//
-// then out[r, h] = acc / l (0 for a row without edges), and the statistics
-// m and l are kept for the backward pass. Every lane of a SIMD group shares
-// (r, h) and the edge loop, so the branches and simd_sum are uniform. No
-// atomics; each output is written once.
+// Per edge: score = simd_sum(att . leaky_relu(x_src[j] + x_dst[r])), then an
+// online softmax (running max m, running sum l, accumulator acc) that reuses
+// the loaded source row for the weighted sum. Speed-ups over the first
+// prototype:
+//   - two edges per step: both rows are loaded before either is used, so the
+//     two memory reads overlap, and the softmax update runs once per pair;
+//   - lazy rescale: acc and l are rescaled only when the max grows (rare
+//     after the first edges), saving most of one exponential per edge;
+//   - base-2 exponentials (fast::exp2 on log2(e)-scaled scores);
+//   - FULL (C == 32 K): no channel bounds checks.
+// row_max is stored in natural-log units (as the CPU path), for the backward.
 //
 // HAS_SKIP: skip[e] (CSR order) leaves edge e out of the softmax (the input
 // self-loops of GATv2Conv, whose scores mlx-graphs sets to -inf).
 // ---------------------------------------------------------------------------
-template <uint K, bool HAS_SKIP>
+constant float kLog2e = 1.4426950408889634f;
+constant float kLn2 = 0.6931471805599453f;
+
+template <uint K, bool HAS_SKIP, bool FULL>
 [[kernel]] void gatv2_attention_fwd(
     const device long* rowptr [[buffer(0)]],
     const device long* col [[buffer(1)]],
@@ -291,47 +299,236 @@ template <uint K, bool HAS_SKIP>
   float acc[K];
   for (uint k = 0; k < K; ++k) {
     const uint c = lane + 32 * k;
-    const bool ok = c < C;
+    const bool ok = FULL || c < C;
     xd[k] = ok ? x_dst[base_d + c] : 0.0f;
-    a[k] = ok ? att[base_a + c] : 0.0f;
+    a[k] = ok ? att[base_a + c] : 0.0f; // 0 past C: those lanes add nothing
     acc[k] = 0.0f;
   }
-  float m = -INFINITY;
+  // No infinities in the loop (fast-math exp2 and comparisons assume
+  // finite values): `any` says whether m holds a score yet, and skipped
+  // edges are tracked with flags, not -inf scores.
+  bool any = false;
+  float m = 0.0f; // running max of the log2-scaled scores, once `any`
   float l = 0.0f;
   const long end = rowptr[r + 1];
-  for (long e = rowptr[r]; e < end; ++e) {
-    if (HAS_SKIP && skip[e]) {
+  for (long e = rowptr[r]; e < end; e += 2) {
+    const bool has1 = e + 1 < end;
+    const bool v0 = !(HAS_SKIP && skip[e]);
+    const bool v1 = has1 && !(HAS_SKIP && skip[e + 1]);
+    if (!v0 && !v1) {
       continue;
     }
-    const ulong base_s = (static_cast<ulong>(col[e]) * H + h) * C;
-    float xs[K];
-    float partial = 0.0f;
+    const ulong b0 = (static_cast<ulong>(col[e]) * H + h) * C;
+    const ulong b1 = has1 ? (static_cast<ulong>(col[e + 1]) * H + h) * C : b0;
+    float xs0[K];
+    float xs1[K];
     for (uint k = 0; k < K; ++k) {
       const uint c = lane + 32 * k;
-      xs[k] = c < C ? x_src[base_s + c] : 0.0f;
-      // a[k] is 0 for the lanes past C, so they add nothing
-      partial += a[k] * leaky(xs[k] + xd[k], slope);
+      const bool ok = FULL || c < C;
+      xs0[k] = ok ? x_src[b0 + c] : 0.0f;
+      xs1[k] = ok ? x_src[b1 + c] : 0.0f;
     }
-    const float score = simd_sum(partial);
-    const float m_new = max(m, score);
-    const float scale = metal::precise::exp(m - m_new); // 0 at the first edge
-    const float p = metal::precise::exp(score - m_new);
-    l = l * scale + p;
+    float p0 = 0.0f;
+    float p1 = 0.0f;
     for (uint k = 0; k < K; ++k) {
-      acc[k] = acc[k] * scale + p * xs[k];
+      p0 += a[k] * leaky(xs0[k] + xd[k], slope);
+      p1 += a[k] * leaky(xs1[k] + xd[k], slope);
     }
-    m = m_new;
+    const float s0 = simd_sum(p0) * kLog2e;
+    const float s1 = has1 ? simd_sum(p1) * kLog2e : s0;
+    const float top = v0 && v1 ? max(s0, s1) : (v0 ? s0 : s1);
+    if (!any) {
+      m = top;
+      any = true;
+    } else if (top > m) { // the max grows: rescale what was summed so far
+      const float scale = fast::exp2(m - top);
+      l *= scale;
+      for (uint k = 0; k < K; ++k) {
+        acc[k] *= scale;
+      }
+      m = top;
+    }
+    const float w0 = v0 ? fast::exp2(s0 - m) : 0.0f;
+    const float w1 = v1 ? fast::exp2(s1 - m) : 0.0f;
+    l += w0 + w1;
+    for (uint k = 0; k < K; ++k) {
+      acc[k] += w0 * xs0[k] + w1 * xs1[k];
+    }
   }
   const float inv = l > 0.0f ? 1.0f / l : 0.0f;
   for (uint k = 0; k < K; ++k) {
     const uint c = lane + 32 * k;
-    if (c < C) {
+    if (FULL || c < C) {
       out[base_d + c] = acc[k] * inv;
     }
   }
   if (lane == 0) {
-    row_max[static_cast<ulong>(r) * H + h] = m;
+    row_max[static_cast<ulong>(r) * H + h] = any ? m * kLn2 : -INFINITY;
     row_sum[static_cast<ulong>(r) * H + h] = l;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fused attention, backward. With w[e] the softmax weight of edge e (from the
+// saved row_max m and row_sum l), G = d out and D[r, h] = G[r, h] . out[r, h]:
+//
+//   d x_src[j] (value path) = sum_{e: col[e] = j} w[e] G[row[e]]
+//   ds[e]                   = w[e] (G[row[e]] . x_src[col[e]] - D[row[e]])
+//   dz[e]                   = ds[e] att leaky_relu'(z[e])
+//   d x_dst[i]              = sum_{e: row[e] = i} dz[e]
+//   d x_src[j] (score path) = sum_{e: col[e] = j} dz[e]
+//   d att                   = sum_e ds[e] leaky_relu(z[e])
+//
+// Pass A (CSR by destination, one SIMD group per (r, h)) recomputes each
+// score and weight, writes d x_dst and the per-row att partial, and stores
+// w and ds per CSR edge. Pass B (transposed CSR, one SIMD group per (j, h))
+// sums both d x_src paths. No atomics, deterministic. Skipped edges get
+// w = ds = 0, so they contribute nothing.
+// ---------------------------------------------------------------------------
+template <uint K, bool HAS_SKIP>
+[[kernel]] void gatv2_attention_bwd_dst(
+    const device long* rowptr [[buffer(0)]],
+    const device long* col [[buffer(1)]],
+    const device float* x_dst [[buffer(2)]],
+    const device float* x_src [[buffer(3)]],
+    const device float* att [[buffer(4)]],
+    const device float* g [[buffer(5)]],
+    const device float* row_max [[buffer(6)]],
+    const device float* row_sum [[buffer(7)]],
+    const device float* dot [[buffer(8)]],
+    const device bool* skip [[buffer(9)]],
+    device float* d_dst [[buffer(10)]],
+    device float* att_part [[buffer(11)]],
+    device float* w_out [[buffer(12)]],
+    device float* ds_out [[buffer(13)]],
+    constant uint& H [[buffer(14)]],
+    constant uint& C [[buffer(15)]],
+    constant uint& N [[buffer(16)]],
+    constant float& slope [[buffer(17)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint h = gid.y;
+  const uint r = gid.z;
+  if (h >= H || r >= N) {
+    return;
+  }
+  const ulong rh = static_cast<ulong>(r) * H + h;
+  const ulong base_d = rh * C;
+  const ulong base_a = static_cast<ulong>(h) * C;
+  float xd[K];
+  float a[K];
+  float gr[K];
+  float dd[K];
+  float da[K];
+  for (uint k = 0; k < K; ++k) {
+    const uint c = lane + 32 * k;
+    const bool ok = c < C;
+    xd[k] = ok ? x_dst[base_d + c] : 0.0f;
+    a[k] = ok ? att[base_a + c] : 0.0f;
+    gr[k] = ok ? g[base_d + c] : 0.0f;
+    dd[k] = 0.0f;
+    da[k] = 0.0f;
+  }
+  const float m = row_max[rh];
+  const float l = row_sum[rh];
+  const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+  const float D = dot[rh];
+  const long end = rowptr[r + 1];
+  for (long e = rowptr[r]; e < end; ++e) {
+    const ulong eh = static_cast<ulong>(e) * H + h;
+    if (HAS_SKIP && skip[e]) {
+      if (lane == 0) {
+        w_out[eh] = 0.0f;
+        ds_out[eh] = 0.0f;
+      }
+      continue;
+    }
+    const ulong b = (static_cast<ulong>(col[e]) * H + h) * C;
+    float xs[K];
+    float sp = 0.0f;
+    float gv = 0.0f;
+    for (uint k = 0; k < K; ++k) {
+      const uint c = lane + 32 * k;
+      xs[k] = c < C ? x_src[b + c] : 0.0f;
+      sp += a[k] * leaky(xs[k] + xd[k], slope);
+      gv += gr[k] * xs[k];
+    }
+    const float score = simd_sum(sp);
+    const float w = metal::precise::exp(score - m) * inv;
+    const float ds = w * (simd_sum(gv) - D);
+    for (uint k = 0; k < K; ++k) {
+      const float z = xs[k] + xd[k];
+      dd[k] += ds * a[k] * leaky_grad(z, slope);
+      da[k] += ds * leaky(z, slope);
+    }
+    if (lane == 0) {
+      w_out[eh] = w;
+      ds_out[eh] = ds;
+    }
+  }
+  for (uint k = 0; k < K; ++k) {
+    const uint c = lane + 32 * k;
+    if (c < C) {
+      d_dst[base_d + c] = dd[k];
+      att_part[base_d + c] = da[k];
+    }
+  }
+}
+
+template <uint K>
+[[kernel]] void gatv2_attention_bwd_src(
+    const device long* t_rowptr [[buffer(0)]],
+    const device long* t_col [[buffer(1)]],
+    const device long* t_perm [[buffer(2)]],
+    const device float* x_dst [[buffer(3)]],
+    const device float* x_src [[buffer(4)]],
+    const device float* att [[buffer(5)]],
+    const device float* g [[buffer(6)]],
+    const device float* w_in [[buffer(7)]],
+    const device float* ds_in [[buffer(8)]],
+    device float* d_src [[buffer(9)]],
+    constant uint& H [[buffer(10)]],
+    constant uint& C [[buffer(11)]],
+    constant uint& NS [[buffer(12)]],
+    constant float& slope [[buffer(13)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint h = gid.y;
+  const uint j = gid.z;
+  if (h >= H || j >= NS) {
+    return;
+  }
+  const ulong base_s = (static_cast<ulong>(j) * H + h) * C;
+  const ulong base_a = static_cast<ulong>(h) * C;
+  float xs[K];
+  float a[K];
+  float acc[K];
+  for (uint k = 0; k < K; ++k) {
+    const uint c = lane + 32 * k;
+    const bool ok = c < C;
+    xs[k] = ok ? x_src[base_s + c] : 0.0f;
+    a[k] = ok ? att[base_a + c] : 0.0f;
+    acc[k] = 0.0f;
+  }
+  const long end = t_rowptr[j + 1];
+  for (long t = t_rowptr[j]; t < end; ++t) {
+    const ulong eh = static_cast<ulong>(t_perm[t]) * H + h; // CSR edge
+    const float w = w_in[eh];
+    const float ds = ds_in[eh];
+    const ulong b = (static_cast<ulong>(t_col[t]) * H + h) * C; // destination
+    for (uint k = 0; k < K; ++k) {
+      const uint c = lane + 32 * k;
+      if (c < C) {
+        const float z = xs[k] + x_dst[b + c];
+        acc[k] += w * g[b + c] + ds * a[k] * leaky_grad(z, slope);
+      }
+    }
+  }
+  for (uint k = 0; k < K; ++k) {
+    const uint c = lane + 32 * k;
+    if (c < C) {
+      d_src[base_s + c] = acc[k];
+    }
   }
 }
 
@@ -361,9 +558,24 @@ instantiate_kernel("gatv2_grad_long_partial_u32", gatv2_grad_long_partial, false
 instantiate_kernel("gatv2_grad_long_partial_i64", gatv2_grad_long_partial, false, long)
 instantiate_kernel("gatv2_grad_long_reduce_att", gatv2_grad_long_reduce, true)
 instantiate_kernel("gatv2_grad_long_reduce", gatv2_grad_long_reduce, false)
-instantiate_kernel("gatv2_attention_fwd_k1", gatv2_attention_fwd, 1, false)
-instantiate_kernel("gatv2_attention_fwd_k2", gatv2_attention_fwd, 2, false)
-instantiate_kernel("gatv2_attention_fwd_k4", gatv2_attention_fwd, 4, false)
-instantiate_kernel("gatv2_attention_fwd_k1_skip", gatv2_attention_fwd, 1, true)
-instantiate_kernel("gatv2_attention_fwd_k2_skip", gatv2_attention_fwd, 2, true)
-instantiate_kernel("gatv2_attention_fwd_k4_skip", gatv2_attention_fwd, 4, true)
+instantiate_kernel("gatv2_attention_fwd_k1", gatv2_attention_fwd, 1, false, false)
+instantiate_kernel("gatv2_attention_fwd_k1_full", gatv2_attention_fwd, 1, false, true)
+instantiate_kernel("gatv2_attention_fwd_k1_skip", gatv2_attention_fwd, 1, true, false)
+instantiate_kernel("gatv2_attention_fwd_k1_full_skip", gatv2_attention_fwd, 1, true, true)
+instantiate_kernel("gatv2_attention_bwd_dst_k1", gatv2_attention_bwd_dst, 1, false)
+instantiate_kernel("gatv2_attention_bwd_dst_k1_skip", gatv2_attention_bwd_dst, 1, true)
+instantiate_kernel("gatv2_attention_bwd_src_k1", gatv2_attention_bwd_src, 1)
+instantiate_kernel("gatv2_attention_fwd_k2", gatv2_attention_fwd, 2, false, false)
+instantiate_kernel("gatv2_attention_fwd_k2_full", gatv2_attention_fwd, 2, false, true)
+instantiate_kernel("gatv2_attention_fwd_k2_skip", gatv2_attention_fwd, 2, true, false)
+instantiate_kernel("gatv2_attention_fwd_k2_full_skip", gatv2_attention_fwd, 2, true, true)
+instantiate_kernel("gatv2_attention_bwd_dst_k2", gatv2_attention_bwd_dst, 2, false)
+instantiate_kernel("gatv2_attention_bwd_dst_k2_skip", gatv2_attention_bwd_dst, 2, true)
+instantiate_kernel("gatv2_attention_bwd_src_k2", gatv2_attention_bwd_src, 2)
+instantiate_kernel("gatv2_attention_fwd_k4", gatv2_attention_fwd, 4, false, false)
+instantiate_kernel("gatv2_attention_fwd_k4_full", gatv2_attention_fwd, 4, false, true)
+instantiate_kernel("gatv2_attention_fwd_k4_skip", gatv2_attention_fwd, 4, true, false)
+instantiate_kernel("gatv2_attention_fwd_k4_full_skip", gatv2_attention_fwd, 4, true, true)
+instantiate_kernel("gatv2_attention_bwd_dst_k4", gatv2_attention_bwd_dst, 4, false)
+instantiate_kernel("gatv2_attention_bwd_dst_k4_skip", gatv2_attention_bwd_dst, 4, true)
+instantiate_kernel("gatv2_attention_bwd_src_k4", gatv2_attention_bwd_src, 4)

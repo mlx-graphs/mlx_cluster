@@ -524,7 +524,8 @@ def _gatv2_attention_reference(rowptr, col, x_dst, x_src, att, slope, skip):
     s = (mx.where(z > 0, z, slope * z) * att.astype(mx.float32)).sum(-1)
     if skip is not None:
         s = mx.where(skip[:, None], -float("inf"), s)
-    m = mx.full((n, heads), -float("inf")).at[row].maximum(s)
+    # the max only keeps exp() in range: no gradient through it
+    m = mx.stop_gradient(mx.full((n, heads), -float("inf")).at[row].maximum(s))
     p = mx.exp(s - m[row])
     if skip is not None:
         p = mx.where(skip[:, None], 0.0, p)
@@ -545,9 +546,9 @@ def gatv2_attention(
     return_stats: bool = False,
     stream=None,
 ):
-    """Fused GATv2 attention, forward only (prototype): the scores, their
-    softmax over each destination's incoming edges and the weighted sum of
-    the source features, in one pass.
+    """Fused GATv2 attention: the scores, their softmax over each
+    destination's incoming edges and the weighted sum of the source
+    features, in one pass.
 
     Equals :func:`gatv2_scores`, then a segment softmax, then :func:`spmm_csr`
     per head, without writing the ``[num_edges, heads]`` scores or weights and
@@ -556,12 +557,18 @@ def gatv2_attention(
         s[e, h]   = sum_c att[h, c] * leaky_relu(x_src[col[e], h, c] + x_dst[row[e], h, c])
         out[i, h] = sum_{e: row[e] == i} softmax_i(s)[e, h] * x_src[col[e], h, :]
 
-    GPU kernel: one SIMD group per (destination, head), lanes over the
-    channels (so a source row is read contiguously), an online softmax over
-    the destination's edges in CSR order. No atomics, deterministic. Hub
-    nodes are walked by a single SIMD group (no long-row split yet).
+    GPU kernels: forward, one SIMD group per (destination, head), lanes over
+    the channels (so a source row is read contiguously), an online softmax
+    over the destination's edges in CSR order, two edges per step. Backward,
+    one pass over the CSR (destination features, ``att``) and one over its
+    transpose (source features), recomputing the weights from the saved
+    softmax statistics. No atomics, deterministic. Hub nodes are walked by a
+    single SIMD group (no long-row split yet).
 
-    Not differentiable yet: taking a gradient raises an error.
+    Differentiable w.r.t. ``x_dst``, ``x_src`` and ``att`` when ``csr`` has
+    its transpose (the default of :func:`coo_to_csr`); the returned
+    statistics are treated as constants. Not ``mx.jvp``, ``mx.vmap`` or
+    second order.
 
     Args:
         x_dst: ``[num_dst, heads, channels]`` (or ``[num_dst, channels]``).
@@ -571,7 +578,8 @@ def gatv2_attention(
         negative_slope: slope of the LeakyReLU for negative inputs.
         csr: the CSR of the edges grouped by destination,
             ``coo_to_csr(row, col, num_dst, num_cols=num_src)`` with
-            ``row = edge_index[1]``, ``col = edge_index[0]``.
+            ``row = edge_index[1]``, ``col = edge_index[0]``. Its transpose
+            is needed for gradients.
         skip: optional ``[num_edges]`` boolean, in the original edge order:
             ``True`` leaves the edge out of the softmax (as a score of
             ``-inf``), e.g. the input self-loops of ``GATv2Conv``.
@@ -603,6 +611,7 @@ def gatv2_attention(
             csr.rowptr, csr.col, x_dst, x_src, att, float(negative_slope), skip
         )
     else:
+        t = csr.transpose
         out, row_max, row_sum = _gatv2_attention(
             csr.rowptr,
             csr.col,
@@ -611,6 +620,9 @@ def gatv2_attention(
             att,
             negative_slope=float(negative_slope),
             skip=skip,
+            t_rowptr=None if t is None else t.rowptr,
+            t_col=None if t is None else t.col,
+            t_perm=None if t is None else t.perm,
             stream=stream,
         )
     if single_head:

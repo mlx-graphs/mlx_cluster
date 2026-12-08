@@ -1,9 +1,10 @@
 """Correctness tests for gatv2_attention (fused GATv2 scores, softmax and
-weighted sum, forward only).
+weighted sum).
 
-Every case is checked against a float64 NumPy reference (scores, segment
-softmax, weighted sum) on CPU and, when available, GPU, and against the
-unfused mlx_cluster pipeline (gatv2_scores, softmax, spmm_csr per head).
+The forward pass is checked against a float64 NumPy reference (scores,
+segment softmax, weighted sum) and against the unfused mlx_cluster pipeline
+(gatv2_scores, softmax, spmm_csr per head); the gradients against mx.grad of
+an MLX-operations reference. Every case runs on CPU and, when available, GPU.
 """
 
 import mlx.core as mx
@@ -209,11 +210,111 @@ def test_deterministic(device):
     assert np.array_equal(np.array(a), np.array(b))
 
 
-def test_gradient_is_not_implemented_yet():
+def mlx_reference(row, col, x_dst, x_src, att, slope=0.2, skip=None):
+    """Differentiable reference with MLX operations (gathers + scatters)."""
+    n, heads = x_dst.shape[0], x_dst.shape[1]
+    src = x_src[col]
+    z = src + x_dst[row]
+    s = (mx.where(z > 0, z, slope * z) * att).sum(-1)
+    if skip is not None:
+        s = mx.where(skip[:, None], -float("inf"), s)
+    m = mx.stop_gradient(mx.full((n, heads), -float("inf")).at[row].maximum(s))
+    p = mx.exp(s - m[row])
+    if skip is not None:
+        p = mx.where(skip[:, None], 0.0, p)
+    total = mx.zeros((n, heads)).at[row].add(p)
+    w = p / mx.where(total > 0, total, 1.0)[row]
+    return mx.zeros(x_dst.shape).at[row].add(w[..., None] * src)
+
+
+def check_grads(row, col, x_dst, x_src, att, slope=0.2, skip=None, atol=1e-3, rtol=1e-3):
+    csr = coo_to_csr(row, col, x_dst.shape[0], num_cols=x_src.shape[0])
+    cot = mx.random.normal(x_dst.shape, key=mx.random.key(11))
+
+    def fused(x_dst, x_src, att):
+        return (gatv2_attention(x_dst, x_src, att, slope, csr=csr, skip=skip) * cot).sum()
+
+    def ref(x_dst, x_src, att):
+        return (mlx_reference(row, col, x_dst, x_src, att, slope, skip) * cot).sum()
+
+    got = mx.grad(fused, argnums=(0, 1, 2))(x_dst, x_src, att)
+    want = mx.grad(ref, argnums=(0, 1, 2))(x_dst, x_src, att)
+    for name, a, b in zip(("x_dst", "x_src", "att"), got, want):
+        assert a.shape == b.shape, name
+        assert_close(a, b, atol=atol, rtol=rtol)
+
+
+@pytest.mark.parametrize("heads", [1, 4])
+@pytest.mark.parametrize("channels", [1, 7, 32, 33, 64, 128])
+def test_gradients_match_reference(device, heads, channels):
+    row, col = random_graph(40, 40, 400, seed=20)
+    check_grads(row, col, *features(40, 40, heads, channels, seed=20))
+
+
+@pytest.mark.parametrize("slope", [0.0, 0.2, 1.0])
+def test_gradients_slopes(device, slope):
+    row, col = random_graph(30, 30, 200, seed=21)
+    check_grads(row, col, *features(30, 30, 2, 16, seed=21), slope=slope)
+
+
+def test_gradients_bipartite_and_isolated(device):
+    row, col = random_graph(25, 60, 120, seed=22)  # many empty rows and sources
+    check_grads(row, col, *features(25, 60, 2, 32, seed=22))
+
+
+def test_gradients_hub_node(device):
+    rng = np.random.default_rng(23)
+    row = np.concatenate([np.zeros(3000, np.int64), rng.integers(0, 64, 400)])
+    col = rng.integers(0, 64, len(row))
+    check_grads(mx.array(row), mx.array(col), *features(64, 64, 4, 32, seed=23))
+
+
+def test_gradients_skip(device):
+    row, col = random_graph(30, 30, 300, seed=24)
+    skip = mx.array(np.random.default_rng(24).random(300) < 0.3)
+    check_grads(row, col, *features(30, 30, 2, 32, seed=24), skip=skip)
+
+
+def test_gradients_large_scores(device):
+    row, col = random_graph(30, 30, 300, seed=25)
+    x_dst, x_src, att = features(30, 30, 2, 32, seed=25, scale=8.0)
+    check_grads(row, col, x_dst, x_src, att, atol=5e-3, rtol=5e-3)
+
+
+def test_gradients_more_than_128_channels(device):
+    row, col = random_graph(20, 20, 150, seed=26)
+    check_grads(row, col, *features(20, 20, 1, 160, seed=26))
+
+
+def test_gradients_no_edges(device):
+    row = mx.array(np.zeros(0, np.int64))
+    col = mx.array(np.zeros(0, np.int64))
+    x_dst, x_src, att = features(5, 5, 2, 8)
+    csr = coo_to_csr(row, col, 5, num_cols=5)
+    grads = mx.grad(
+        lambda a, b, c: gatv2_attention(a, b, c, csr=csr).sum(), argnums=(0, 1, 2)
+    )(x_dst, x_src, att)
+    assert all(np.all(np.array(g) == 0) for g in grads)
+
+
+def test_gradients_deterministic(device):
+    row, col = random_graph(100, 100, 2000, seed=27)
+    x_dst, x_src, att = features(100, 100, 4, 32, seed=27)
+    csr = coo_to_csr(row, col, 100, num_cols=100)
+    f = mx.grad(
+        lambda a, b, c: gatv2_attention(a, b, c, csr=csr).square().sum(),
+        argnums=(0, 1, 2),
+    )
+    first, second = f(x_dst, x_src, att), f(x_dst, x_src, att)
+    assert all(np.array_equal(np.array(a), np.array(b)) for a, b in zip(first, second))
+
+
+def test_gradient_needs_the_transpose():
     row, col = random_graph(10, 10, 40)
     x_dst, x_src, att = features(10, 10, 1, 8)
-    csr = coo_to_csr(row, col, 10, num_cols=10)
-    with pytest.raises(Exception, match="not implemented"):
+    csr = coo_to_csr(row, col, 10, num_cols=10, transpose=False)
+    gatv2_attention(x_dst, x_src, att, csr=csr)  # the forward pass works
+    with pytest.raises(Exception, match="transpose"):
         mx.grad(lambda xs: gatv2_attention(x_dst, xs, att, csr=csr).sum())(x_src)
 
 
