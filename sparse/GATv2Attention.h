@@ -94,14 +94,14 @@ class GATv2Attention : public mx::Primitive {
 /**
  * Backward of GATv2Attention.
  *
- * Inputs: rowptr, col, x_dst, x_src, att, g (d out), row_max, row_sum,
- * dot (g . out per row and head), t_rowptr, t_col, t_perm, then skip with
- * has_skip.
+ * Inputs: rowptr, col, x_dst, x_src, att, g (d out), out, row_max, row_sum,
+ * t_rowptr, t_col, t_perm, then skip with has_skip.
  *
  * Outputs: d x_dst [num_dst, H, C], d x_src [num_src, H, C], att_part
- * [num_dst, H, C] (d att = att_part summed over rows), and the softmax
- * weight and score gradient of every CSR edge, [E, H] each (scratch, read by
- * the second pass).
+ * [num_dst, H, C] (d att = att_part summed over rows), then scratch read by
+ * the second pass: the softmax weight and score gradient of every CSR edge,
+ * [E, H] each, and the signs of z, uint32 [E, H, K] (bit b of word k: channel
+ * 32 k + b is positive; K = ceil(C / 32)).
  */
 class GATv2AttentionGrad : public mx::Primitive {
  public:

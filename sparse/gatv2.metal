@@ -379,12 +379,20 @@ template <uint K, bool HAS_SKIP, bool FULL>
 //   d x_src[j] (score path) = sum_{e: col[e] = j} dz[e]
 //   d att                   = sum_e ds[e] leaky_relu(z[e])
 //
-// Pass A (CSR by destination, one SIMD group per (r, h)) recomputes each
-// score and weight, writes d x_dst and the per-row att partial, and stores
-// w and ds per CSR edge. Pass B (transposed CSR, one SIMD group per (j, h))
-// sums both d x_src paths. No atomics, deterministic. Skipped edges get
-// w = ds = 0, so they contribute nothing.
+// Pass A (CSR by destination, one SIMD group per (r, h)) computes D, then
+// recomputes each edge's score and weight, writes d x_dst and the per-row
+// att partial, and stores per CSR edge: w, ds, and the signs of z as bits
+// (simd_ballot, one 32-bit word per 32 channels). Pass B (transposed CSR,
+// one SIMD group per (j, h)) sums both d x_src paths; with the sign bits it
+// needs only G[row[e]], not x_dst[row[e]], halving what it reads per edge.
+// Both passes take two edges per step so their row reads overlap. No atomics,
+// deterministic. Skipped edges get w = ds = 0, so they contribute nothing.
 // ---------------------------------------------------------------------------
+inline uint sign_bits(bool positive) {
+  return static_cast<uint>(
+      static_cast<simd_vote::vote_t>(simd_ballot(positive)));
+}
+
 template <uint K, bool HAS_SKIP>
 [[kernel]] void gatv2_attention_bwd_dst(
     const device long* rowptr [[buffer(0)]],
@@ -393,18 +401,19 @@ template <uint K, bool HAS_SKIP>
     const device float* x_src [[buffer(3)]],
     const device float* att [[buffer(4)]],
     const device float* g [[buffer(5)]],
-    const device float* row_max [[buffer(6)]],
-    const device float* row_sum [[buffer(7)]],
-    const device float* dot [[buffer(8)]],
+    const device float* fwd_out [[buffer(6)]],
+    const device float* row_max [[buffer(7)]],
+    const device float* row_sum [[buffer(8)]],
     const device bool* skip [[buffer(9)]],
     device float* d_dst [[buffer(10)]],
     device float* att_part [[buffer(11)]],
     device float* w_out [[buffer(12)]],
     device float* ds_out [[buffer(13)]],
-    constant uint& H [[buffer(14)]],
-    constant uint& C [[buffer(15)]],
-    constant uint& N [[buffer(16)]],
-    constant float& slope [[buffer(17)]],
+    device uint* sign_out [[buffer(14)]],
+    constant uint& H [[buffer(15)]],
+    constant uint& C [[buffer(16)]],
+    constant uint& N [[buffer(17)]],
+    constant float& slope [[buffer(18)]],
     uint3 gid [[thread_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint h = gid.y;
@@ -420,50 +429,77 @@ template <uint K, bool HAS_SKIP>
   float gr[K];
   float dd[K];
   float da[K];
+  float gdot = 0.0f;
   for (uint k = 0; k < K; ++k) {
     const uint c = lane + 32 * k;
     const bool ok = c < C;
     xd[k] = ok ? x_dst[base_d + c] : 0.0f;
     a[k] = ok ? att[base_a + c] : 0.0f;
     gr[k] = ok ? g[base_d + c] : 0.0f;
+    gdot += ok ? gr[k] * fwd_out[base_d + c] : 0.0f;
     dd[k] = 0.0f;
     da[k] = 0.0f;
   }
+  const float D = simd_sum(gdot);
   const float m = row_max[rh];
   const float l = row_sum[rh];
   const float inv = l > 0.0f ? 1.0f / l : 0.0f;
-  const float D = dot[rh];
   const long end = rowptr[r + 1];
-  for (long e = rowptr[r]; e < end; ++e) {
-    const ulong eh = static_cast<ulong>(e) * H + h;
-    if (HAS_SKIP && skip[e]) {
-      if (lane == 0) {
-        w_out[eh] = 0.0f;
-        ds_out[eh] = 0.0f;
-      }
-      continue;
-    }
-    const ulong b = (static_cast<ulong>(col[e]) * H + h) * C;
-    float xs[K];
-    float sp = 0.0f;
-    float gv = 0.0f;
+  for (long e = rowptr[r]; e < end; e += 2) {
+    const bool has1 = e + 1 < end;
+    const bool v0 = !(HAS_SKIP && skip[e]);
+    const bool v1 = has1 && !(HAS_SKIP && skip[e + 1]);
+    const ulong b0 = (static_cast<ulong>(col[e]) * H + h) * C;
+    const ulong b1 = has1 ? (static_cast<ulong>(col[e + 1]) * H + h) * C : b0;
+    float xs0[K];
+    float xs1[K];
+    float sp0 = 0.0f;
+    float sp1 = 0.0f;
+    float gv0 = 0.0f;
+    float gv1 = 0.0f;
     for (uint k = 0; k < K; ++k) {
       const uint c = lane + 32 * k;
-      xs[k] = c < C ? x_src[b + c] : 0.0f;
-      sp += a[k] * leaky(xs[k] + xd[k], slope);
-      gv += gr[k] * xs[k];
+      const bool ok = c < C;
+      xs0[k] = ok ? x_src[b0 + c] : 0.0f;
+      xs1[k] = ok ? x_src[b1 + c] : 0.0f;
     }
-    const float score = simd_sum(sp);
-    const float w = metal::precise::exp(score - m) * inv;
-    const float ds = w * (simd_sum(gv) - D);
     for (uint k = 0; k < K; ++k) {
-      const float z = xs[k] + xd[k];
-      dd[k] += ds * a[k] * leaky_grad(z, slope);
-      da[k] += ds * leaky(z, slope);
+      sp0 += a[k] * leaky(xs0[k] + xd[k], slope);
+      sp1 += a[k] * leaky(xs1[k] + xd[k], slope);
+      gv0 += gr[k] * xs0[k];
+      gv1 += gr[k] * xs1[k];
+    }
+    const float s0 = simd_sum(sp0);
+    const float q0 = simd_sum(gv0);
+    const float s1 = has1 ? simd_sum(sp1) : 0.0f;
+    const float q1 = has1 ? simd_sum(gv1) : 0.0f;
+    const float w0 = v0 ? metal::precise::exp(s0 - m) * inv : 0.0f;
+    const float w1 = v1 ? metal::precise::exp(s1 - m) * inv : 0.0f;
+    const float ds0 = w0 * (q0 - D);
+    const float ds1 = w1 * (q1 - D);
+    const ulong e0h = static_cast<ulong>(e) * H + h;
+    for (uint k = 0; k < K; ++k) {
+      const float z0 = xs0[k] + xd[k];
+      const float z1 = xs1[k] + xd[k];
+      dd[k] += ds0 * a[k] * leaky_grad(z0, slope) +
+          ds1 * a[k] * leaky_grad(z1, slope);
+      da[k] += ds0 * leaky(z0, slope) + ds1 * leaky(z1, slope);
+      const uint bits0 = sign_bits(z0 > 0.0f);
+      const uint bits1 = sign_bits(z1 > 0.0f);
+      if (lane == 0) {
+        sign_out[e0h * K + k] = bits0;
+        if (has1) {
+          sign_out[(e0h + H) * K + k] = bits1;
+        }
+      }
     }
     if (lane == 0) {
-      w_out[eh] = w;
-      ds_out[eh] = ds;
+      w_out[e0h] = w0;
+      ds_out[e0h] = ds0;
+      if (has1) {
+        w_out[e0h + H] = w1;
+        ds_out[e0h + H] = ds1;
+      }
     }
   }
   for (uint k = 0; k < K; ++k) {
@@ -480,17 +516,16 @@ template <uint K>
     const device long* t_rowptr [[buffer(0)]],
     const device long* t_col [[buffer(1)]],
     const device long* t_perm [[buffer(2)]],
-    const device float* x_dst [[buffer(3)]],
-    const device float* x_src [[buffer(4)]],
-    const device float* att [[buffer(5)]],
-    const device float* g [[buffer(6)]],
-    const device float* w_in [[buffer(7)]],
-    const device float* ds_in [[buffer(8)]],
-    device float* d_src [[buffer(9)]],
-    constant uint& H [[buffer(10)]],
-    constant uint& C [[buffer(11)]],
-    constant uint& NS [[buffer(12)]],
-    constant float& slope [[buffer(13)]],
+    const device float* att [[buffer(3)]],
+    const device float* g [[buffer(4)]],
+    const device float* w_in [[buffer(5)]],
+    const device float* ds_in [[buffer(6)]],
+    const device uint* sign_in [[buffer(7)]],
+    device float* d_src [[buffer(8)]],
+    constant uint& H [[buffer(9)]],
+    constant uint& C [[buffer(10)]],
+    constant uint& NS [[buffer(11)]],
+    constant float& slope [[buffer(12)]],
     uint3 gid [[thread_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   const uint h = gid.y;
@@ -500,27 +535,33 @@ template <uint K>
   }
   const ulong base_s = (static_cast<ulong>(j) * H + h) * C;
   const ulong base_a = static_cast<ulong>(h) * C;
-  float xs[K];
   float a[K];
   float acc[K];
   for (uint k = 0; k < K; ++k) {
     const uint c = lane + 32 * k;
-    const bool ok = c < C;
-    xs[k] = ok ? x_src[base_s + c] : 0.0f;
-    a[k] = ok ? att[base_a + c] : 0.0f;
+    a[k] = c < C ? att[base_a + c] : 0.0f;
     acc[k] = 0.0f;
   }
   const long end = t_rowptr[j + 1];
-  for (long t = t_rowptr[j]; t < end; ++t) {
-    const ulong eh = static_cast<ulong>(t_perm[t]) * H + h; // CSR edge
-    const float w = w_in[eh];
-    const float ds = ds_in[eh];
-    const ulong b = (static_cast<ulong>(t_col[t]) * H + h) * C; // destination
+  for (long t = t_rowptr[j]; t < end; t += 2) {
+    const bool has1 = t + 1 < end;
+    const ulong e0h = static_cast<ulong>(t_perm[t]) * H + h; // CSR edge
+    const ulong e1h = has1 ? static_cast<ulong>(t_perm[t + 1]) * H + h : e0h;
+    const ulong g0 = (static_cast<ulong>(t_col[t]) * H + h) * C; // destination
+    const ulong g1 = has1 ? (static_cast<ulong>(t_col[t + 1]) * H + h) * C : g0;
+    const float w0 = w_in[e0h];
+    const float ds0 = ds_in[e0h];
+    const float w1 = has1 ? w_in[e1h] : 0.0f;
+    const float ds1 = has1 ? ds_in[e1h] : 0.0f;
     for (uint k = 0; k < K; ++k) {
       const uint c = lane + 32 * k;
       if (c < C) {
-        const float z = xs[k] + x_dst[b + c];
-        acc[k] += w * g[b + c] + ds * a[k] * leaky_grad(z, slope);
+        const float lg0 =
+            ((sign_in[e0h * K + k] >> lane) & 1u) ? 1.0f : slope;
+        const float lg1 =
+            ((sign_in[e1h * K + k] >> lane) & 1u) ? 1.0f : slope;
+        acc[k] += w0 * g[g0 + c] + ds0 * a[k] * lg0 + w1 * g[g1 + c] +
+            ds1 * a[k] * lg1;
       }
     }
   }

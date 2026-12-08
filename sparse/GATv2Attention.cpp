@@ -231,8 +231,6 @@ std::vector<mx::array> GATv2Attention::vjp(
     // Only d out flows back: row_max and row_sum are treated as constants
     // (their cotangents, zero unless used, are ignored).
     auto g = as_float(cotangents[0], s);
-    auto dot = mx::contiguous(
-        mx::sum(mx::multiply(g, outputs[0], s), -1, false, s), false, s);
     const size_t t0 = 5 + (has_skip_ ? 1 : 0);
     std::vector<mx::array> inputs = {
         primals[0],
@@ -241,9 +239,9 @@ std::vector<mx::array> GATv2Attention::vjp(
         x_src,
         att,
         g,
+        outputs[0],
         outputs[1],
         outputs[2],
-        dot,
         primals[t0],
         primals[t0 + 1],
         primals[t0 + 2]};
@@ -251,13 +249,20 @@ std::vector<mx::array> GATv2Attention::vjp(
       inputs.push_back(primals[5]);
     }
     const int H = x_dst.shape(1);
+    const int K = static_cast<int>(lanes_k(x_dst.shape(2)));
     auto outs = mx::array::make_arrays(
         {x_dst.shape(),
          x_src.shape(),
          x_dst.shape(),
          {static_cast<int>(E), H},
-         {static_cast<int>(E), H}},
-        {mx::float32, mx::float32, mx::float32, mx::float32, mx::float32},
+         {static_cast<int>(E), H},
+         {static_cast<int>(E), H, K}},
+        {mx::float32,
+         mx::float32,
+         mx::float32,
+         mx::float32,
+         mx::float32,
+         mx::uint32},
         std::make_shared<GATv2AttentionGrad>(s, slope_, has_skip_),
         std::move(inputs));
     d_dst = outs[0];
@@ -320,9 +325,9 @@ void GATv2AttentionGrad::eval_cpu(
                 x_src = inputs[3],
                 att = inputs[4],
                 g = inputs[5],
-                row_max = inputs[6],
-                row_sum = inputs[7],
-                dot = inputs[8],
+                fwd_out = inputs[6],
+                row_max = inputs[7],
+                row_sum = inputs[8],
                 t_rowptr = inputs[9],
                 t_col = inputs[10],
                 t_perm = inputs[11],
@@ -333,6 +338,7 @@ void GATv2AttentionGrad::eval_cpu(
                 ap_ptr = outputs[2].data<float>(),
                 w_ptr = outputs[3].data<float>(),
                 dsc_ptr = outputs[4].data<float>(),
+                sign_ptr = outputs[5].data<uint32_t>(),
                 N,
                 NS,
                 H,
@@ -344,9 +350,10 @@ void GATv2AttentionGrad::eval_cpu(
     const float* xs = x_src.data<float>();
     const float* at = att.data<float>();
     const float* gg = g.data<float>();
+    const float* fo = fwd_out.data<float>();
     const float* mm = row_max.data<float>();
     const float* ll = row_sum.data<float>();
-    const float* dt = dot.data<float>();
+    const int64_t K = lanes_k(static_cast<int>(C));
     const int64_t* trp = t_rowptr.data<int64_t>();
     const int64_t* tcl = t_col.data<int64_t>();
     const int64_t* tpm = t_perm.data<int64_t>();
@@ -365,14 +372,28 @@ void GATv2AttentionGrad::eval_cpu(
         std::fill(ap, ap + C, 0.0f);
         const float l = ll[rh];
         const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+        float D = 0.0f;
+        for (int64_t c = 0; c < C; ++c) {
+          D += gr[c] * fo[rh * C + c];
+        }
         for (int64_t e = rp[r]; e < rp[r + 1]; ++e) {
           const int64_t eh = e * H + h;
+          const float* src = xs + (cl[e] * H + h) * C;
+          // signs of z, as the GPU's simd_ballot words
+          for (int64_t k = 0; k < K; ++k) {
+            uint32_t bits = 0;
+            for (int64_t b = 0; b < 32 && 32 * k + b < C; ++b) {
+              if (src[32 * k + b] + d[32 * k + b] > 0.0f) {
+                bits |= 1u << b;
+              }
+            }
+            sign_ptr[eh * K + k] = bits;
+          }
           if (sk && sk[e]) {
             w_ptr[eh] = 0.0f;
             dsc_ptr[eh] = 0.0f;
             continue;
           }
-          const float* src = xs + (cl[e] * H + h) * C;
           float score = 0.0f;
           float gv = 0.0f;
           for (int64_t c = 0; c < C; ++c) {
@@ -380,7 +401,7 @@ void GATv2AttentionGrad::eval_cpu(
             gv += gr[c] * src[c];
           }
           const float w = std::exp(score - mm[rh]) * inv;
-          const float ds = w * (gv - dt[rh]);
+          const float ds = w * (gv - D);
           for (int64_t c = 0; c < C; ++c) {
             const float z = src[c] + d[c];
             dd[c] += ds * a[c] * leaky_grad(z, slope);
@@ -403,9 +424,10 @@ void GATv2AttentionGrad::eval_cpu(
           const float w = w_ptr[eh];
           const float ds = dsc_ptr[eh];
           const int64_t b = (tcl[t] * H + h) * C;
+          const uint32_t* bits = sign_ptr + eh * K;
           for (int64_t c = 0; c < C; ++c) {
-            const float z = src[c] + xd[b + c];
-            out[c] += w * gg[b + c] + ds * a[c] * leaky_grad(z, slope);
+            const float lg = ((bits[c / 32] >> (c % 32)) & 1u) ? 1.0f : slope;
+            out[c] += w * gg[b + c] + ds * a[c] * lg;
           }
         }
       }
@@ -445,17 +467,18 @@ void GATv2AttentionGrad::eval_gpu(
         lib);
     enc.set_compute_pipeline_state(ka);
     for (int i = 0; i < 9; ++i) {
-      enc.set_input_array(inputs[i], i);
+      enc.set_input_array(inputs[i], i); // ..., g, out, row_max, row_sum
     }
     enc.set_input_array(has_skip_ ? inputs[kGradFixed] : inputs[0], 9);
-    enc.set_output_array(outputs[0], 10);
-    enc.set_output_array(outputs[2], 11);
-    enc.set_output_array(outputs[3], 12);
-    enc.set_output_array(outputs[4], 13);
-    enc.set_bytes(H, 14);
-    enc.set_bytes(C, 15);
-    enc.set_bytes(N, 16);
-    enc.set_bytes(slope, 17);
+    enc.set_output_array(outputs[0], 10); // d x_dst
+    enc.set_output_array(outputs[2], 11); // att partials
+    enc.set_output_array(outputs[3], 12); // w
+    enc.set_output_array(outputs[4], 13); // ds
+    enc.set_output_array(outputs[5], 14); // signs of z
+    enc.set_bytes(H, 15);
+    enc.set_bytes(C, 16);
+    enc.set_bytes(N, 17);
+    enc.set_bytes(slope, 18);
     enc.dispatch_threads(MTL::Size(32, H, N), MTL::Size(32, th, tz));
   }
 
@@ -467,17 +490,16 @@ void GATv2AttentionGrad::eval_gpu(
     enc.set_input_array(inputs[9], 0); // t_rowptr
     enc.set_input_array(inputs[10], 1); // t_col
     enc.set_input_array(inputs[11], 2); // t_perm
-    enc.set_input_array(inputs[2], 3); // x_dst
-    enc.set_input_array(inputs[3], 4); // x_src
-    enc.set_input_array(inputs[4], 5); // att
-    enc.set_input_array(inputs[5], 6); // g
-    enc.set_input_array(outputs[3], 7); // w
-    enc.set_input_array(outputs[4], 8); // ds
-    enc.set_output_array(outputs[1], 9);
-    enc.set_bytes(H, 10);
-    enc.set_bytes(C, 11);
-    enc.set_bytes(NS, 12);
-    enc.set_bytes(slope, 13);
+    enc.set_input_array(inputs[4], 3); // att
+    enc.set_input_array(inputs[5], 4); // g
+    enc.set_input_array(outputs[3], 5); // w
+    enc.set_input_array(outputs[4], 6); // ds
+    enc.set_input_array(outputs[5], 7); // signs of z
+    enc.set_output_array(outputs[1], 8);
+    enc.set_bytes(H, 9);
+    enc.set_bytes(C, 10);
+    enc.set_bytes(NS, 11);
+    enc.set_bytes(slope, 12);
     enc.dispatch_threads(MTL::Size(32, H, NS), MTL::Size(32, th, tz));
   }
 }
