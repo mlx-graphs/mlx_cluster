@@ -41,6 +41,7 @@ ${CMAKE_CURRENT_LIST_DIR}/random_walks/NeighborSample.cpp
 ${CMAKE_CURRENT_LIST_DIR}/sampling/HeteroNeighborSample.cpp
 ${CMAKE_CURRENT_LIST_DIR}/sparse/SpMM.cpp
 ${CMAKE_CURRENT_LIST_DIR}/sparse/GATv2Scores.cpp
+${CMAKE_CURRENT_LIST_DIR}/sparse/GATv2Attention.cpp
 )
 
 target_include_directories(mlx_cluster

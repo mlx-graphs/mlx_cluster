@@ -242,6 +242,99 @@ template <bool WITH_ATT>
   }
 }
 
+// ---------------------------------------------------------------------------
+// Fused attention, forward: scores, softmax and weighted sum in one pass.
+//
+// One SIMD group per (row r, head h), as in gatv2_scores, but walking the
+// row's edges in CSR order. Lane l holds channels l, l + 32, ... (K of them),
+// so the 32 lanes read a source row x_src[j, h, :] together (contiguous), as
+// the threads of spmm_csr do. For each edge:
+//
+//   score = simd_sum(att . leaky_relu(x_src[j] + x_dst[r]))
+//   online softmax: m' = max(m, score), l = l * e^(m - m') + e^(score - m')
+//   acc = acc * e^(m - m') + e^(score - m') * x_src[j]   (same loaded row)
+//
+// then out[r, h] = acc / l (0 for a row without edges), and the statistics
+// m and l are kept for the backward pass. Every lane of a SIMD group shares
+// (r, h) and the edge loop, so the branches and simd_sum are uniform. No
+// atomics; each output is written once.
+//
+// HAS_SKIP: skip[e] (CSR order) leaves edge e out of the softmax (the input
+// self-loops of GATv2Conv, whose scores mlx-graphs sets to -inf).
+// ---------------------------------------------------------------------------
+template <uint K, bool HAS_SKIP>
+[[kernel]] void gatv2_attention_fwd(
+    const device long* rowptr [[buffer(0)]],
+    const device long* col [[buffer(1)]],
+    const device float* x_dst [[buffer(2)]],
+    const device float* x_src [[buffer(3)]],
+    const device float* att [[buffer(4)]],
+    const device bool* skip [[buffer(5)]],
+    device float* out [[buffer(6)]],
+    device float* row_max [[buffer(7)]],
+    device float* row_sum [[buffer(8)]],
+    constant uint& H [[buffer(9)]],
+    constant uint& C [[buffer(10)]],
+    constant uint& N [[buffer(11)]],
+    constant float& slope [[buffer(12)]],
+    uint3 gid [[thread_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint h = gid.y;
+  const uint r = gid.z;
+  if (h >= H || r >= N) {
+    return;
+  }
+  const ulong base_d = (static_cast<ulong>(r) * H + h) * C;
+  const ulong base_a = static_cast<ulong>(h) * C;
+  float xd[K];
+  float a[K];
+  float acc[K];
+  for (uint k = 0; k < K; ++k) {
+    const uint c = lane + 32 * k;
+    const bool ok = c < C;
+    xd[k] = ok ? x_dst[base_d + c] : 0.0f;
+    a[k] = ok ? att[base_a + c] : 0.0f;
+    acc[k] = 0.0f;
+  }
+  float m = -INFINITY;
+  float l = 0.0f;
+  const long end = rowptr[r + 1];
+  for (long e = rowptr[r]; e < end; ++e) {
+    if (HAS_SKIP && skip[e]) {
+      continue;
+    }
+    const ulong base_s = (static_cast<ulong>(col[e]) * H + h) * C;
+    float xs[K];
+    float partial = 0.0f;
+    for (uint k = 0; k < K; ++k) {
+      const uint c = lane + 32 * k;
+      xs[k] = c < C ? x_src[base_s + c] : 0.0f;
+      // a[k] is 0 for the lanes past C, so they add nothing
+      partial += a[k] * leaky(xs[k] + xd[k], slope);
+    }
+    const float score = simd_sum(partial);
+    const float m_new = max(m, score);
+    const float scale = metal::precise::exp(m - m_new); // 0 at the first edge
+    const float p = metal::precise::exp(score - m_new);
+    l = l * scale + p;
+    for (uint k = 0; k < K; ++k) {
+      acc[k] = acc[k] * scale + p * xs[k];
+    }
+    m = m_new;
+  }
+  const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+  for (uint k = 0; k < K; ++k) {
+    const uint c = lane + 32 * k;
+    if (c < C) {
+      out[base_d + c] = acc[k] * inv;
+    }
+  }
+  if (lane == 0) {
+    row_max[static_cast<ulong>(r) * H + h] = m;
+    row_sum[static_cast<ulong>(r) * H + h] = l;
+  }
+}
+
 #define instantiate_kernel(name, func, ...) \
   template [[host_name(name)]] [[kernel]] decltype(func<__VA_ARGS__>) \
       func<__VA_ARGS__>;
@@ -268,3 +361,9 @@ instantiate_kernel("gatv2_grad_long_partial_u32", gatv2_grad_long_partial, false
 instantiate_kernel("gatv2_grad_long_partial_i64", gatv2_grad_long_partial, false, long)
 instantiate_kernel("gatv2_grad_long_reduce_att", gatv2_grad_long_reduce, true)
 instantiate_kernel("gatv2_grad_long_reduce", gatv2_grad_long_reduce, false)
+instantiate_kernel("gatv2_attention_fwd_k1", gatv2_attention_fwd, 1, false)
+instantiate_kernel("gatv2_attention_fwd_k2", gatv2_attention_fwd, 2, false)
+instantiate_kernel("gatv2_attention_fwd_k4", gatv2_attention_fwd, 4, false)
+instantiate_kernel("gatv2_attention_fwd_k1_skip", gatv2_attention_fwd, 1, true)
+instantiate_kernel("gatv2_attention_fwd_k2_skip", gatv2_attention_fwd, 2, true)
+instantiate_kernel("gatv2_attention_fwd_k4_skip", gatv2_attention_fwd, 4, true)
