@@ -10,6 +10,7 @@
 #include <sampling/HeteroNeighborSample.h>
 #include <sparse/SpMM.h>
 #include <sparse/GATv2Scores.h>
+#include <sparse/GATv2Attention.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
@@ -482,5 +483,34 @@ NB_MODULE(_ext, m){
         R"(
             Low-level GATv2 attention scores. Prefer
             :func:`mlx_cluster.gatv2_scores`.
+        )");
+
+    m.def(
+        "_gatv2_attention",
+        [](const mx::array& rowptr,
+           const mx::array& csr_col,
+           const mx::array& x_dst,
+           const mx::array& x_src,
+           const mx::array& att,
+           float negative_slope,
+           std::optional<mx::array> skip,
+           std::optional<mx::array> t_rowptr,
+           std::optional<mx::array> t_col,
+           std::optional<mx::array> t_perm,
+           nb::object stream) {
+          auto outs = mlx_sparse::gatv2_attention(
+              rowptr, csr_col, x_dst, x_src, att, negative_slope, skip,
+              t_rowptr, t_col, t_perm,
+              stream.is_none() ? mx::StreamOrDevice{}
+                               : nb::cast<mx::StreamOrDevice>(stream));
+          return nb::make_tuple(outs[0], outs[1], outs[2]);
+        },
+        "rowptr"_a, "csr_col"_a, "x_dst"_a, "x_src"_a, "att"_a,
+        nb::kw_only(), "negative_slope"_a = 0.2f, "skip"_a = nb::none(),
+        "t_rowptr"_a = nb::none(), "t_col"_a = nb::none(),
+        "t_perm"_a = nb::none(), "stream"_a = nb::none(),
+        R"(
+            Low-level fused GATv2 attention. Prefer
+            :func:`mlx_cluster.gatv2_attention`.
         )");
 }
