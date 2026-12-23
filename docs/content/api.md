@@ -12,6 +12,10 @@ the SpMM functions.
 
 ::: mlx_cluster.neighbor_sample
 
+::: mlx_cluster.temporal_neighbor_sample
+
+::: mlx_cluster.TemporalSamplerOutput
+
 ## Heterogeneous graphs
 
 ::: mlx_cluster.hetero_neighbor_sample
