@@ -16,6 +16,7 @@ pip install mlx-cluster
 - **Neighbor sampling**: multi-hop GraphSAGE sampling ([`neighbor_sample`][mlx_cluster.neighbor_sample]), heterogeneous graphs ([`hetero_neighbor_sample`][mlx_cluster.hetero_neighbor_sample]) and meta-path walks ([`metapath_random_walk`][mlx_cluster.metapath_random_walk]).
 - **Fused message passing**: SpMM with `sum`, `mean`, `max` and `min`, with gradients, in COO ([`spmm_coo`][mlx_cluster.spmm_coo]) and load-balanced CSR ([`spmm_csr`][mlx_cluster.spmm_csr]) formats.
 - **Attention scores**: multi-head dot products per edge ([`edge_scores`][mlx_cluster.edge_scores]) without per-edge feature arrays.
+- **Point clouds**: neighbors within a radius with a cell list ([`radius_cell_list`][mlx_cluster.radius_cell_list]), on several CPU threads.
 
 ## Where to go next
 
