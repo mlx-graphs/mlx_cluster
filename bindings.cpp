@@ -36,7 +36,11 @@ mlx_sparse::SpMMReduce parse_reduce(const std::string& r) {
 }
 } // namespace
 
+// spatial/SpatialBindings.cpp
+void register_spatial(nb::module_& m);
+
 NB_MODULE(_ext, m){
+    register_spatial(m);
 
     m.def(
       "random_walk",

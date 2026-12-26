@@ -43,11 +43,18 @@ ${CMAKE_CURRENT_LIST_DIR}/sparse/SpMM.cpp
 ${CMAKE_CURRENT_LIST_DIR}/sparse/GATv2Scores.cpp
 ${CMAKE_CURRENT_LIST_DIR}/community/Community.cpp
 ${CMAKE_CURRENT_LIST_DIR}/sparse/GATv2Attention.cpp
+${CMAKE_CURRENT_LIST_DIR}/spatial/RadiusCellList.cpp
 )
 
 target_include_directories(mlx_cluster
 PUBLIC
 ${CMAKE_CURRENT_LIST_DIR})
+
+# The radius search must round distances like NumPy and MLX (no fused
+# multiply-adds), so that it finds the same pairs at the edge of the radius.
+set_source_files_properties(
+  ${CMAKE_CURRENT_LIST_DIR}/spatial/RadiusCellList.cpp
+  PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 
 target_link_libraries(mlx_cluster PUBLIC mlx phmap)
 
@@ -76,6 +83,7 @@ nanobind_add_module(
   NB_STATIC STABLE_ABI LTO NOMINSIZE
   NB_DOMAIN mlx 
   ${CMAKE_CURRENT_LIST_DIR}/bindings.cpp
+  ${CMAKE_CURRENT_LIST_DIR}/spatial/SpatialBindings.cpp
 )
 
 target_link_libraries(_ext PRIVATE mlx_cluster)

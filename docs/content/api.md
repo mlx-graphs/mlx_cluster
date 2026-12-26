@@ -30,6 +30,10 @@ the SpMM functions.
     options:
       members: false
 
+## Point clouds
+
+::: mlx_cluster.radius_cell_list
+
 ## Sparse matrix multiplication
 
 ::: mlx_cluster.spmm_coo
