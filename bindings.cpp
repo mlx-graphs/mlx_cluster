@@ -8,6 +8,7 @@
 #include <nanobind/stl/vector.h>
 #include <random_walks/NeighborSample.h>
 #include <sampling/HeteroNeighborSample.h>
+#include <sampling/TemporalNeighborSample.h>
 #include <sparse/SpMM.h>
 #include <sparse/GATv2Scores.h>
 #include <community/Community.h>
@@ -16,6 +17,7 @@
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/tuple.h>
 #include <nanobind/stl/unordered_map.h>
+#include <nanobind/ndarray.h>
 namespace nb = nanobind;
 using namespace nb::literals;
 using namespace mlx::core;
@@ -33,6 +35,20 @@ mlx_sparse::SpMMReduce parse_reduce(const std::string& r) {
   }
   throw std::invalid_argument(
       "[spmm] reduce must be 'sum', 'max' or 'min', got '" + r + "'.");
+}
+using Int64Vector =
+    nb::ndarray<const int64_t, nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+using TimeVector = nb::ndarray<nb::ndim<1>, nb::c_contig, nb::device::cpu>;
+
+// A NumPy array that takes ownership of `v` (no copy).
+nb::ndarray<nb::numpy, int64_t, nb::ndim<1>> to_numpy(std::vector<int64_t>&& v) {
+  auto* owned = new std::vector<int64_t>(std::move(v));
+  nb::capsule owner(owned, [](void* p) noexcept {
+    delete static_cast<std::vector<int64_t>*>(p);
+  });
+  size_t shape[1] = {owned->size()};
+  return nb::ndarray<nb::numpy, int64_t, nb::ndim<1>>(
+      owned->data(), 1, shape, owner);
 }
 } // namespace
 
@@ -290,6 +306,104 @@ NB_MODULE(_ext, m){
             Returns:
                 tuple of dicts: (node_id, row, col, edge_id,
                 num_sampled_nodes, num_sampled_edges)
+        )");
+
+    m.def(
+        "_temporal_neighbor_sample",
+        [](Int64Vector colptr,
+           Int64Vector row,
+           Int64Vector seeds,
+           const std::vector<int64_t>& num_neighbors,
+           std::optional<TimeVector> seed_time,
+           std::optional<TimeVector> csc_time,
+           bool replace,
+           const std::string& temporal_strategy,
+           uint64_t seed) {
+            if (temporal_strategy != "uniform" && temporal_strategy != "last") {
+                throw std::invalid_argument(
+                    "temporal_strategy must be 'uniform' or 'last', got '" +
+                    temporal_strategy + "'");
+            }
+            if (colptr.shape(0) == 0) {
+                throw std::invalid_argument("colptr must have at least one entry");
+            }
+            const bool temporal = seed_time.has_value() && csc_time.has_value();
+            const bool is_float =
+                temporal && seed_time->dtype() == nb::dtype<double>();
+            if (temporal) {
+                const auto dt = seed_time->dtype();
+                if (csc_time->dtype() != dt ||
+                    (dt != nb::dtype<double>() && dt != nb::dtype<int64_t>())) {
+                    throw std::invalid_argument(
+                        "seed_time and csc_time must both be int64 or both float64");
+                }
+                if (static_cast<int64_t>(seed_time->shape(0)) !=
+                    static_cast<int64_t>(seeds.shape(0))) {
+                    throw std::invalid_argument(
+                        "seed_time must have one entry per seed");
+                }
+                if (csc_time->shape(0) != row.shape(0)) {
+                    throw std::invalid_argument(
+                        "csc_time must have one entry per CSC entry (row)");
+                }
+            }
+            const int64_t num_nodes = static_cast<int64_t>(colptr.shape(0)) - 1;
+            const int64_t num_entries = static_cast<int64_t>(row.shape(0));
+            const int64_t num_seeds = static_cast<int64_t>(seeds.shape(0));
+            const bool last = temporal_strategy == "last";
+
+            mlx_cluster::TemporalSampleOutput out;
+            {
+                // Pure C++ on host memory: let other Python threads (e.g. a
+                // training loop) run meanwhile.
+                nb::gil_scoped_release release;
+                if (!temporal) {
+                    out = mlx_cluster::temporal_neighbor_sample<int64_t>(
+                        colptr.data(), num_nodes, row.data(), num_entries,
+                        seeds.data(), num_seeds, num_neighbors, nullptr,
+                        nullptr, replace, last, seed);
+                } else if (is_float) {
+                    out = mlx_cluster::temporal_neighbor_sample<double>(
+                        colptr.data(), num_nodes, row.data(), num_entries,
+                        seeds.data(), num_seeds, num_neighbors,
+                        static_cast<const double*>(seed_time->data()),
+                        static_cast<const double*>(csc_time->data()), replace,
+                        last, seed);
+                } else {
+                    out = mlx_cluster::temporal_neighbor_sample<int64_t>(
+                        colptr.data(), num_nodes, row.data(), num_entries,
+                        seeds.data(), num_seeds, num_neighbors,
+                        static_cast<const int64_t*>(seed_time->data()),
+                        static_cast<const int64_t*>(csc_time->data()), replace,
+                        last, seed);
+                }
+            }
+            return nb::make_tuple(
+                to_numpy(std::move(out.node)),
+                to_numpy(std::move(out.batch)),
+                to_numpy(std::move(out.row)),
+                to_numpy(std::move(out.col)),
+                to_numpy(std::move(out.edge)),
+                std::move(out.num_sampled_nodes),
+                std::move(out.num_sampled_edges));
+        },
+        "colptr"_a,
+        "row"_a,
+        "seeds"_a,
+        "num_neighbors"_a,
+        "seed_time"_a.none(),
+        "csc_time"_a.none(),
+        "replace"_a,
+        "temporal_strategy"_a,
+        "seed"_a,
+        R"(
+            Low-level disjoint / temporal neighbor sampling on NumPy arrays.
+            Prefer :func:`mlx_cluster.temporal_neighbor_sample`, which
+            converts its inputs and fills in defaults.
+
+            Returns:
+                tuple: (node, batch, row, col, edge, num_sampled_nodes,
+                num_sampled_edges), the first five as int64 NumPy arrays.
         )");
 
     m.def(
